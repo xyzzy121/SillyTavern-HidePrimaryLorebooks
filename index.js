@@ -4,16 +4,18 @@ export function onActivate() {
     if (deactivate) return;
 
     const context = SillyTavern.getContext();
+    const readyEvents = [context.eventTypes.APP_INITIALIZED, context.eventTypes.APP_READY].filter(Boolean);
     let removeControls = null;
     const onReady = () => {
-        removeControls ??= addControls(context);
+        if (deactivate === stop) removeControls ??= addControls(context);
     };
 
-    deactivate = () => {
-        context.eventSource.removeListener(context.eventTypes.APP_READY, onReady);
+    const stop = () => {
+        for (const event of readyEvents) context.eventSource.removeListener(event, onReady);
         removeControls?.();
     };
-    context.eventSource.on(context.eventTypes.APP_READY, onReady);
+    deactivate = stop;
+    for (const event of readyEvents) context.eventSource.on(event, onReady);
 }
 
 export function onDisable() {
@@ -42,6 +44,7 @@ function addControls(context) {
 
     const pickers = [];
     let hiddenValues = new Set();
+    let disposed = false;
     function refreshHiddenValues() {
         const primaryNames = new Set(context.characters.map(character => character?.data?.extensions?.world));
         const next = new Set();
@@ -55,6 +58,7 @@ function addControls(context) {
 
     const isHidden = option => !checkbox.checked && hiddenValues.has(option?.value);
     function updatePickers(forceClose = false) {
+        if (disposed) return;
         const changed = refreshHiddenValues();
         for (const picker of pickers) picker.update(forceClose || (changed && !checkbox.checked));
     }
@@ -66,6 +70,7 @@ function addControls(context) {
     let syncNativeGlobal;
 
     function cleanup() {
+        disposed = true;
         observer.disconnect();
         eventSource.removeListener(eventTypes.CHARACTER_EDITED, onSourceChanged);
         eventSource.removeListener(eventTypes.CHARACTER_PAGE_LOADED, onSourceChanged);
@@ -92,7 +97,9 @@ function addControls(context) {
                 attributeFilter: ['disabled', 'label', 'value', 'selected'],
             } : { childList: true });
             if (onMobile && $select[0] === globalSelect) {
-                syncNativeGlobal = () => picker.update();
+                syncNativeGlobal = () => {
+                    if (!disposed) picker.update();
+                };
                 eventSource.on(eventTypes.WORLDINFO_SETTINGS_UPDATED, syncNativeGlobal);
             }
         }

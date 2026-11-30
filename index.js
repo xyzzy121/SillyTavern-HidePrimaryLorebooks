@@ -114,9 +114,11 @@ function nativePicker($source, isHidden, accessibleName) {
         view.style.textOverflow = 'ellipsis';
     }
 
-    view.addEventListener('change', () => {
+    view.addEventListener('change', event => {
+        event.stopPropagation();
         const values = [...view.selectedOptions].map(option => option.value);
-        $source.val(source.multiple ? values : (values[0] ?? null)).trigger('change');
+        $source.val(source.multiple ? values : (values[0] ?? null));
+        source.dispatchEvent(new Event('change', { bubbles: true }));
     });
     source.hidden = true;
     source.after(view);

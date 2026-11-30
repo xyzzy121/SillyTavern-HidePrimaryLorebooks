@@ -217,28 +217,26 @@ function optionGroup(option) {
 
 function desktopPicker($select, isHidden, refreshHiddenValues, onWidgetChange) {
     let widget;
-    let installedMatcher;
-    let restoreMatcher;
+    let restoreMatches;
     let chipButtons;
 
     function bindWidget() {
         const current = $select.data('select2');
-        if (widget !== current) {
-            restoreMatcher?.();
-            restoreMatcher = undefined;
-            installedMatcher = undefined;
-            chipButtons?.restore();
-            widget = current;
-            chipButtons = current && $select[0].multiple ? makeChipButtonsFocusable(current, isHidden) : undefined;
-            onWidgetChange?.(current);
-        }
-        if (!current) return;
+        if (widget === current) return;
+        restoreMatches?.();
+        restoreMatches = undefined;
+        chipButtons?.restore();
+        widget = current;
+        chipButtons = current && $select[0].multiple ? makeChipButtonsFocusable(current, isHidden) : undefined;
+        onWidgetChange?.(current);
 
-        const originalMatcher = current.options.get('matcher');
-        if (originalMatcher === installedMatcher) return;
-        restoreMatcher?.();
+        // Select2's adapter consults the live matcher, even when it changes during an open search.
+        const adapter = current?.dataAdapter;
+        const originalMatches = adapter?.matches;
+        if (typeof originalMatches !== 'function') return;
+        const hadOwnMatches = Object.hasOwn(adapter, 'matches');
         let active = true;
-        const matcher = function (params, data) {
+        const matches = function (params, data) {
             if (active) {
                 if (isHidden(data.element)) return null;
                 if (data.children?.length) {
@@ -247,13 +245,14 @@ function desktopPicker($select, isHidden, refreshHiddenValues, onWidgetChange) {
                     if (children.length !== data.children.length) data = { ...data, children };
                 }
             }
-            return originalMatcher.call(this, params, data);
+            return originalMatches.call(this, params, data);
         };
-        current.options.set('matcher', matcher);
-        installedMatcher = matcher;
-        restoreMatcher = () => {
+        adapter.matches = matches;
+        restoreMatches = () => {
             active = false;
-            if (current.options.get('matcher') === matcher) current.options.set('matcher', originalMatcher);
+            if (adapter.matches !== matches) return;
+            if (hadOwnMatches) adapter.matches = originalMatches;
+            else delete adapter.matches;
         };
     }
 
@@ -284,7 +283,7 @@ function desktopPicker($select, isHidden, refreshHiddenValues, onWidgetChange) {
             widgetObserver?.disconnect();
             $select.off('select2:opening.hidePrimaryLorebooks', onOpening);
             if ($select.data('select2') === widget) widget?.close();
-            restoreMatcher?.();
+            restoreMatches?.();
             chipButtons?.restore();
         },
     };

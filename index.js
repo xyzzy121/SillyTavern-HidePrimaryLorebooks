@@ -17,8 +17,9 @@ export function onActivate() {
 }
 
 export function onDisable() {
-    deactivate?.();
+    const stop = deactivate;
     deactivate = null;
+    stop?.();
 }
 
 function addControls(context) {
@@ -27,23 +28,21 @@ function addControls(context) {
     const globalSelect = document.getElementById('world_info');
     const activationControls = document.getElementById('wiTopBlock');
     const $ = window.jQuery;
-    if (!editorSelect || !globalSelect || !activationControls || !$?.fn.select2) return null;
+    if (!editorSelect || !globalSelect || !activationControls || !$) return null;
 
     const checkbox = document.createElement('input');
     checkbox.type = 'checkbox';
     checkbox.id = 'hide-primary-lorebooks-show';
-    checkbox.checked = false;
     checkbox.autocomplete = 'off';
-
     const caption = document.createElement('small');
     caption.textContent = t`Show primary character lorebooks`;
     const label = document.createElement('label');
     label.className = 'checkbox_label';
     label.append(checkbox, caption);
-    activationControls.after(label);
 
+    const pickers = [];
     let hiddenValues = new Set();
-    function refresh() {
+    function refreshHiddenValues() {
         const primaryNames = new Set(context.characters.map(character => character?.data?.extensions?.world));
         const next = new Set();
         context.getWorldInfoNames().forEach((name, index) => {
@@ -55,83 +54,188 @@ function addControls(context) {
     }
 
     const isHidden = option => !checkbox.checked && hiddenValues.has(option?.value);
-    const editorPicker = filterPicker($(editorSelect), {
-        placeholder: t`--- Pick to Edit ---`,
-        searchInputPlaceholder: t`Search...`,
-        allowClear: true,
-        closeOnSelect: true,
-    }, refresh, isHidden);
-    const globalPicker = filterPicker($(globalSelect), {
-        width: '100%',
-        placeholder: t`No Worlds active. Click here to select.`,
-        allowClear: true,
-        closeOnSelect: false,
-    }, refresh, isHidden);
-
-    function closePickers() {
-        editorPicker.close();
-        globalPicker.close();
+    function updatePickers(forceClose = false) {
+        const changed = refreshHiddenValues();
+        for (const picker of pickers) picker.update(forceClose || (changed && !checkbox.checked));
     }
+    const onOptionsChanged = () => { updatePickers(true); };
+    const onSourceChanged = () => { updatePickers(); };
+    const observer = new MutationObserver(onOptionsChanged);
+    const $editor = $(editorSelect);
+    const $global = $(globalSelect);
 
-    function onCharactersChanged() {
-        if (refresh() && !checkbox.checked) closePickers();
-    }
-
-    const observer = new MutationObserver(() => {
-        refresh();
-        closePickers();
-    });
-    observer.observe(editorSelect, { childList: true });
-    observer.observe(globalSelect, { childList: true });
-    eventSource.on(eventTypes.CHARACTER_EDITED, onCharactersChanged);
-    eventSource.on(eventTypes.CHARACTER_PAGE_LOADED, onCharactersChanged);
-    checkbox.addEventListener('change', closePickers);
-    refresh();
-
-    return () => {
+    function cleanup() {
         observer.disconnect();
-        eventSource.removeListener(eventTypes.CHARACTER_EDITED, onCharactersChanged);
-        eventSource.removeListener(eventTypes.CHARACTER_PAGE_LOADED, onCharactersChanged);
-        checkbox.removeEventListener('change', closePickers);
-        editorPicker.restore();
-        globalPicker.restore();
+        eventSource.removeListener(eventTypes.CHARACTER_EDITED, onSourceChanged);
+        eventSource.removeListener(eventTypes.CHARACTER_PAGE_LOADED, onSourceChanged);
+        $editor.off('change.hidePrimaryLorebooks', onSourceChanged);
+        $global.off('change.hidePrimaryLorebooks', onSourceChanged);
+        checkbox.removeEventListener('change', onOptionsChanged);
+        for (const picker of pickers) picker.restore();
         label.remove();
+    }
+
+    try {
+        const onMobile = context.isMobile();
+        pickers.push(onMobile && !$editor.data('select2')
+            ? nativePicker($editor, isHidden, t`Pick to Edit`)
+            : desktopPicker($editor, isHidden, refreshHiddenValues));
+        pickers.push(onMobile && !$global.data('select2')
+            ? nativePicker($global, isHidden, t`Active World(s) for all chats`)
+            : desktopPicker($global, isHidden, refreshHiddenValues));
+
+        updatePickers();
+        activationControls.after(label);
+        for (const $select of [$editor, $global]) {
+            $select.on('change.hidePrimaryLorebooks', onSourceChanged);
+            observer.observe($select[0], { childList: true });
+        }
+        eventSource.on(eventTypes.CHARACTER_EDITED, onSourceChanged);
+        eventSource.on(eventTypes.CHARACTER_PAGE_LOADED, onSourceChanged);
+        checkbox.addEventListener('change', onOptionsChanged);
+    } catch (error) {
+        cleanup();
+        throw error;
+    }
+
+    return cleanup;
+}
+
+function nativePicker($source, isHidden, accessibleName) {
+    // SillyTavern's shortcuts and activation lookups use the original option indexes.
+    const source = $source[0];
+    const view = source.cloneNode(false);
+    const previousHidden = source.getAttribute('hidden');
+    view.id = `hide-primary-lorebooks-${source.multiple ? 'global' : 'editor'}`;
+    view.removeAttribute('name');
+    view.setAttribute('aria-label', accessibleName);
+    if (!source.multiple) {
+        view.classList.add('flex1', 'whitespacenowrap');
+        view.style.textOverflow = 'ellipsis';
+    }
+
+    view.addEventListener('change', () => {
+        const values = [...view.selectedOptions].map(option => option.value);
+        $source.val(source.multiple ? values : (values[0] ?? null)).trigger('change');
+    });
+    source.hidden = true;
+    source.after(view);
+
+    return {
+        update() {
+            const options = [...source.options].filter(option => option.selected || !isHidden(option));
+            const existing = view.options;
+            // Leave the native list intact when only the selected values change.
+            if (options.length !== existing.length || options.some((option, index) => {
+                const current = existing[index];
+                return option.value !== current.value || option.label !== current.label || option.disabled !== current.disabled;
+            })) {
+                view.replaceChildren(...options.map(option => option.cloneNode(true)));
+            }
+
+            if (source.multiple) {
+                options.forEach((option, index) => { existing[index].selected = option.selected; });
+            } else {
+                view.selectedIndex = options.findIndex(option => option.selected);
+            }
+            view.disabled = source.disabled;
+        },
+        restore() {
+            view.remove();
+            if (previousHidden === null) source.removeAttribute('hidden');
+            else source.setAttribute('hidden', previousHidden);
+        },
     };
 }
 
-function filterPicker($select, defaults, refresh, isHidden) {
-    // Keep the original options available to SillyTavern's index-based selectors.
-    const ownsWidget = !$select.data('select2');
-    if (ownsWidget) $select.select2(defaults);
+function desktopPicker($select, isHidden, refreshHiddenValues) {
+    let widget;
+    let restoreWidget;
+    let updateButtons;
 
-    const widget = $select.data('select2');
-    const originalMatcher = widget.options.get('matcher');
-    let filtering = true;
-    const matcher = function (params, data) {
-        if (filtering && isHidden(data.element)) return null;
-        return originalMatcher.call(this, params, data);
-    };
-    const onOpening = () => {
-        refresh();
-    };
+    function bindWidget() {
+        const current = $select.data('select2');
+        if (widget === current) return;
+        restoreWidget?.();
+        widget = current;
+        restoreWidget = undefined;
+        updateButtons = undefined;
+        if (!current) return;
 
-    widget.options.set('matcher', matcher);
+        const originalMatcher = current.options.get('matcher');
+        let active = true;
+        const matcher = function (params, data) {
+            if (active && isHidden(data.element)) return null;
+            return originalMatcher.call(this, params, data);
+        };
+        const chipButtons = $select[0].multiple ? makeChipButtonsFocusable(current, isHidden) : null;
+        current.options.set('matcher', matcher);
+        updateButtons = chipButtons?.update;
+        restoreWidget = () => {
+            active = false;
+            chipButtons?.restore();
+            if (current.options.get('matcher') === matcher) current.options.set('matcher', originalMatcher);
+        };
+    }
+
+    function onOpening() {
+        refreshHiddenValues();
+        bindWidget();
+        updateButtons?.();
+    }
+
+    bindWidget();
     $select.on('select2:opening.hidePrimaryLorebooks', onOpening);
-
     return {
-        close() {
-            if ($select.data('select2') === widget) widget.close();
+        update(close) {
+            bindWidget();
+            if (close) widget?.close();
+            updateButtons?.();
         },
         restore() {
-            filtering = false;
             $select.off('select2:opening.hidePrimaryLorebooks', onOpening);
-            if ($select.data('select2') !== widget) return;
-            widget.close();
-            if (ownsWidget) {
-                $select.select2('destroy');
-            } else if (widget.options.get('matcher') === matcher) {
-                widget.options.set('matcher', originalMatcher);
-            }
+            if ($select.data('select2') === widget) widget?.close();
+            restoreWidget?.();
+        },
+    };
+}
+
+function makeChipButtonsFocusable(widget, isHidden) {
+    const selection = widget.$selection[0];
+    const select2Utils = window.jQuery.fn.select2.amd.require('select2/utils');
+    const changed = new Map();
+
+    function restoreButton(button, previous) {
+        if (button.getAttribute('tabindex') !== '0') return;
+        if (previous === null) button.removeAttribute('tabindex');
+        else button.setAttribute('tabindex', previous);
+    }
+
+    function update() {
+        const hiddenButtons = new Set();
+        for (const button of selection.querySelectorAll('.select2-selection__choice__remove')) {
+            const choice = button.closest('.select2-selection__choice');
+            if (!isHidden(select2Utils.GetData(choice, 'data')?.element)) continue;
+            hiddenButtons.add(button);
+            if (button.tabIndex === 0) continue;
+            if (!changed.has(button)) changed.set(button, button.getAttribute('tabindex'));
+            button.tabIndex = 0;
+        }
+        for (const [button, previous] of changed) {
+            if (hiddenButtons.has(button)) continue;
+            restoreButton(button, previous);
+            changed.delete(button);
+        }
+    }
+
+    const observer = new MutationObserver(update);
+    observer.observe(selection, { childList: true, subtree: true });
+    return {
+        update,
+        restore() {
+            observer.disconnect();
+            for (const [button, previous] of changed) restoreButton(button, previous);
+            changed.clear();
         },
     };
 }

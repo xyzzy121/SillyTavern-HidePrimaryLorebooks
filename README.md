@@ -14,4 +14,4 @@ Requires **SillyTavern 1.18.0 or later**.
 
 Check **Show primary character lorebooks** in the Lorebook tab to reveal primary books in both dropdowns. The checkbox starts unchecked each time the page loads.
 
-You can still open a primary book from its character’s globe button. If a primary book is already active globally, its selection remains visible and removable. Character lore activation and embedding in PNG exports continue to work.
+You can still open a primary book from its character’s globe button. If a primary book is already active globally, its selection remains visible and removable. On mobile, the native pickers keep the current selection available until you change it. Character lore activation and embedding in PNG exports continue to work.

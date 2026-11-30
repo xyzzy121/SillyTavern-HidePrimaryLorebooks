@@ -1,7 +1,7 @@
 {
   "display_name": "Hide Primary Lorebooks",
   "author": "Paradox",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "minimum_client_version": "1.18.0",
   "homePage": "https://github.com/xyzzy121/SillyTavern-HidePrimaryLorebooks",
   "js": "index.js",

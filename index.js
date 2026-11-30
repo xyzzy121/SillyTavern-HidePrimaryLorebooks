@@ -63,11 +63,13 @@ function addControls(context) {
     const observer = new MutationObserver(onOptionsChanged);
     const $editor = $(editorSelect);
     const $global = $(globalSelect);
+    let syncNativeGlobal;
 
     function cleanup() {
         observer.disconnect();
         eventSource.removeListener(eventTypes.CHARACTER_EDITED, onSourceChanged);
         eventSource.removeListener(eventTypes.CHARACTER_PAGE_LOADED, onSourceChanged);
+        if (syncNativeGlobal) eventSource.removeListener(eventTypes.WORLDINFO_SETTINGS_UPDATED, syncNativeGlobal);
         $editor.off('change.hidePrimaryLorebooks', onSourceChanged);
         $global.off('change.hidePrimaryLorebooks', onSourceChanged);
         checkbox.removeEventListener('change', onOptionsChanged);
@@ -77,19 +79,25 @@ function addControls(context) {
 
     try {
         const onMobile = context.isMobile();
-        pickers.push(onMobile && !$editor.data('select2')
-            ? nativePicker($editor, isHidden, t`Pick to Edit`)
-            : desktopPicker($editor, isHidden, refreshHiddenValues));
-        pickers.push(onMobile && !$global.data('select2')
-            ? nativePicker($global, isHidden, t`Active World(s) for all chats`)
-            : desktopPicker($global, isHidden, refreshHiddenValues));
-
+        for (const [$select, name] of [[$editor, t`Pick to Edit`], [$global, t`Active World(s) for all chats`]]) {
+            const picker = onMobile
+                ? nativePicker($select, isHidden, name, refreshHiddenValues)
+                : desktopPicker($select, isHidden, refreshHiddenValues);
+            pickers.push(picker);
+            $select.on('change.hidePrimaryLorebooks', onSourceChanged);
+            observer.observe($select[0], onMobile ? {
+                childList: true,
+                subtree: true,
+                characterData: true,
+                attributeFilter: ['disabled', 'label', 'value', 'selected'],
+            } : { childList: true });
+            if (onMobile && $select[0] === globalSelect) {
+                syncNativeGlobal = () => picker.update();
+                eventSource.on(eventTypes.WORLDINFO_SETTINGS_UPDATED, syncNativeGlobal);
+            }
+        }
         updatePickers();
         activationControls.after(label);
-        for (const $select of [$editor, $global]) {
-            $select.on('change.hidePrimaryLorebooks', onSourceChanged);
-            observer.observe($select[0], { childList: true });
-        }
         eventSource.on(eventTypes.CHARACTER_EDITED, onSourceChanged);
         eventSource.on(eventTypes.CHARACTER_PAGE_LOADED, onSourceChanged);
         checkbox.addEventListener('change', onOptionsChanged);
@@ -101,48 +109,100 @@ function addControls(context) {
     return cleanup;
 }
 
-function nativePicker($source, isHidden, accessibleName) {
+function nativePicker($source, isHidden, accessibleName, refreshHiddenValues) {
     // SillyTavern's shortcuts and activation lookups use the original option indexes.
     const source = $source[0];
+    const initialWidget = $source.data('select2');
     const view = source.cloneNode(false);
     const previousHidden = source.getAttribute('hidden');
     view.id = `hide-primary-lorebooks-${source.multiple ? 'global' : 'editor'}`;
     view.removeAttribute('name');
     view.setAttribute('aria-label', accessibleName);
+    if (initialWidget) {
+        view.classList.remove('select2-hidden-accessible');
+        view.removeAttribute('data-select2-id');
+        view.removeAttribute('aria-hidden');
+    }
     if (!source.multiple) {
         view.classList.add('flex1', 'whitespacenowrap');
         view.style.textOverflow = 'ellipsis';
     }
 
-    view.addEventListener('change', event => {
+    function forwardSelection(event) {
         event.stopPropagation();
+        if (source.disabled || view.hidden) return;
         const values = [...view.selectedOptions].map(option => option.value);
         $source.val(source.multiple ? values : (values[0] ?? null));
-        source.dispatchEvent(new Event('change', { bubbles: true }));
+        source.dispatchEvent(new Event(event.type, { bubbles: event.bubbles, composed: event.composed }));
+    }
+    const enhancedPicker = desktopPicker($source, isHidden, refreshHiddenValues, widget => {
+        if (!widget) {
+            view.tabIndex = source.tabIndex;
+            updateView();
+        }
+        view.hidden = previousHidden !== null || Boolean(widget);
     });
+    view.addEventListener('input', forwardSelection);
+    view.addEventListener('change', forwardSelection);
     source.hidden = true;
-    source.after(view);
+    const widgetContainer = initialWidget?.$container?.[0];
+    const anchor = widgetContainer?.parentNode === source.parentNode ? widgetContainer : source;
+    anchor.after(view);
+
+    function updateView() {
+        const options = [...source.options].filter(option => option.selected || !isHidden(option));
+        const existing = view.options;
+        // Leave the native list intact when only the selected values change.
+        if (options.length !== existing.length || options.some((option, index) => {
+            const current = existing[index];
+            const originalGroup = optionGroup(option);
+            const currentGroup = optionGroup(current);
+            const sharesOriginalGroup = originalGroup === optionGroup(options[index - 1]);
+            const sharesCurrentGroup = currentGroup === optionGroup(existing[index - 1]);
+            return option.value !== current.value || option.label !== current.label
+                || option.text !== current.text || option.disabled !== current.disabled
+                || originalGroup?.label !== currentGroup?.label || originalGroup?.disabled !== currentGroup?.disabled
+                || sharesOriginalGroup !== sharesCurrentGroup;
+        })) {
+            const content = document.createDocumentFragment();
+            let previousGroup;
+            let groupCopy;
+            for (const option of options) {
+                const group = optionGroup(option);
+                if (group !== previousGroup) {
+                    previousGroup = group;
+                    groupCopy = group?.cloneNode(false);
+                    if (groupCopy) {
+                        groupCopy.removeAttribute('id');
+                        groupCopy.removeAttribute('data-select2-id');
+                        content.append(groupCopy);
+                    }
+                }
+                const copy = option.cloneNode(true);
+                copy.removeAttribute('id');
+                copy.removeAttribute('data-select2-id');
+                (groupCopy ?? content).append(copy);
+            }
+            view.replaceChildren(content);
+        }
+
+        if (source.multiple) {
+            options.forEach((option, index) => { existing[index].selected = option.selected; });
+        } else {
+            view.selectedIndex = options.findIndex(option => option.selected);
+        }
+        view.disabled = source.disabled;
+    }
 
     return {
-        update() {
-            const options = [...source.options].filter(option => option.selected || !isHidden(option));
-            const existing = view.options;
-            // Leave the native list intact when only the selected values change.
-            if (options.length !== existing.length || options.some((option, index) => {
-                const current = existing[index];
-                return option.value !== current.value || option.label !== current.label || option.disabled !== current.disabled;
-            })) {
-                view.replaceChildren(...options.map(option => option.cloneNode(true)));
-            }
-
-            if (source.multiple) {
-                options.forEach((option, index) => { existing[index].selected = option.selected; });
-            } else {
-                view.selectedIndex = options.findIndex(option => option.selected);
-            }
-            view.disabled = source.disabled;
+        update(close) {
+            enhancedPicker.update(close);
+            updateView();
         },
         restore() {
+            enhancedPicker.restore();
+            view.removeEventListener('input', forwardSelection);
+            view.removeEventListener('change', forwardSelection);
             view.remove();
             if (previousHidden === null) source.removeAttribute('hidden');
             else source.setAttribute('hidden', previousHidden);
@@ -150,32 +210,49 @@ function nativePicker($source, isHidden, accessibleName) {
     };
 }
 
-function desktopPicker($select, isHidden, refreshHiddenValues) {
+function optionGroup(option) {
+    const parent = option?.parentElement;
+    return parent instanceof HTMLOptGroupElement ? parent : null;
+}
+
+function desktopPicker($select, isHidden, refreshHiddenValues, onWidgetChange) {
     let widget;
-    let restoreWidget;
-    let updateButtons;
+    let installedMatcher;
+    let restoreMatcher;
+    let chipButtons;
 
     function bindWidget() {
         const current = $select.data('select2');
-        if (widget === current) return;
-        restoreWidget?.();
-        widget = current;
-        restoreWidget = undefined;
-        updateButtons = undefined;
+        if (widget !== current) {
+            restoreMatcher?.();
+            restoreMatcher = undefined;
+            installedMatcher = undefined;
+            chipButtons?.restore();
+            widget = current;
+            chipButtons = current && $select[0].multiple ? makeChipButtonsFocusable(current, isHidden) : undefined;
+            onWidgetChange?.(current);
+        }
         if (!current) return;
 
         const originalMatcher = current.options.get('matcher');
+        if (originalMatcher === installedMatcher) return;
+        restoreMatcher?.();
         let active = true;
         const matcher = function (params, data) {
-            if (active && isHidden(data.element)) return null;
+            if (active) {
+                if (isHidden(data.element)) return null;
+                if (data.children?.length) {
+                    const children = data.children.filter(child => !isHidden(child.element));
+                    if (!children.length) return null;
+                    if (children.length !== data.children.length) data = { ...data, children };
+                }
+            }
             return originalMatcher.call(this, params, data);
         };
-        const chipButtons = $select[0].multiple ? makeChipButtonsFocusable(current, isHidden) : null;
         current.options.set('matcher', matcher);
-        updateButtons = chipButtons?.update;
-        restoreWidget = () => {
+        installedMatcher = matcher;
+        restoreMatcher = () => {
             active = false;
-            chipButtons?.restore();
             if (current.options.get('matcher') === matcher) current.options.set('matcher', originalMatcher);
         };
     }
@@ -183,21 +260,32 @@ function desktopPicker($select, isHidden, refreshHiddenValues) {
     function onOpening() {
         refreshHiddenValues();
         bindWidget();
-        updateButtons?.();
+        chipButtons?.update();
     }
 
     bindWidget();
     $select.on('select2:opening.hidePrimaryLorebooks', onOpening);
+    let widgetObserver;
+    if (($select[0].multiple || onWidgetChange) && $select[0].parentNode) {
+        widgetObserver = new MutationObserver(() => {
+            if (widget === $select.data('select2')) return;
+            bindWidget();
+            chipButtons?.update();
+        });
+        widgetObserver.observe($select[0].parentNode, { childList: true });
+    }
     return {
         update(close) {
             bindWidget();
             if (close) widget?.close();
-            updateButtons?.();
+            chipButtons?.update();
         },
         restore() {
+            widgetObserver?.disconnect();
             $select.off('select2:opening.hidePrimaryLorebooks', onOpening);
             if ($select.data('select2') === widget) widget?.close();
-            restoreWidget?.();
+            restoreMatcher?.();
+            chipButtons?.restore();
         },
     };
 }

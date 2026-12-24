@@ -1,3 +1,5 @@
+const API_REQUEST = 'hide-primary-lorebooks:request-api';
+const API_AVAILABLE = 'hide-primary-lorebooks:api';
 let deactivate = null;
 
 export function onActivate() {
@@ -5,14 +7,19 @@ export function onActivate() {
 
     const context = SillyTavern.getContext();
     const readyEvents = [context.eventTypes.APP_INITIALIZED, context.eventTypes.APP_READY].filter(Boolean);
-    let removeControls = null;
+    let controls = null;
     const onReady = () => {
-        if (deactivate === stop) removeControls ??= addControls(context);
+        if (deactivate !== stop || controls) return;
+        controls = addControls(context);
+        controls?.announce();
     };
 
     const stop = () => {
         for (const event of readyEvents) context.eventSource.removeListener(event, onReady);
-        removeControls?.();
+        if (controls) {
+            controls.cleanup();
+            void context.eventSource.emit(API_AVAILABLE, null);
+        }
     };
     deactivate = stop;
     for (const event of readyEvents) context.eventSource.on(event, onReady);
@@ -22,6 +29,12 @@ export function onDisable() {
     const stop = deactivate;
     deactivate = null;
     stop?.();
+}
+
+function sameMembers(left, right) {
+    if (left.size !== right.size) return false;
+    for (const item of left) if (!right.has(item)) return false;
+    return true;
 }
 
 function addControls(context) {
@@ -44,16 +57,56 @@ function addControls(context) {
 
     const pickers = [];
     let hiddenValues = new Set();
+    let primaryNames = new Set();
+    let showPrimary = false;
     let disposed = false;
+    const subscribers = new Set();
+    const getState = () => ({ showPrimary, primaryNames: [...primaryNames] });
+    const api = Object.freeze({
+        version: 1,
+        getState,
+        setShowPrimary(value) {
+            if (disposed || typeof value !== 'boolean' || value === showPrimary) return;
+            checkbox.checked = value;
+            onOptionsChanged();
+        },
+        subscribe(callback) {
+            if (disposed || typeof callback !== 'function') return () => {};
+            subscribers.add(callback);
+            return () => subscribers.delete(callback);
+        },
+    });
+    function announce() {
+        if (!disposed) void eventSource.emit(API_AVAILABLE, api);
+    }
+
     function refreshHiddenValues() {
-        const primaryNames = new Set(context.characters.map(character => character?.data?.extensions?.world));
-        const next = new Set();
+        const linkedNames = new Set(context.characters.map(character => character?.data?.extensions?.world));
+        const names = new Set();
+        const values = new Set();
         context.getWorldInfoNames().forEach((name, index) => {
-            if (name && primaryNames.has(name)) next.add(String(index));
+            if (name && linkedNames.has(name)) {
+                names.add(name);
+                values.add(String(index));
+            }
         });
-        const changed = next.size !== hiddenValues.size || [...next].some(value => !hiddenValues.has(value));
-        hiddenValues = next;
-        return changed;
+        // Reordering can change picker indexes without changing the books.
+        // A rename can change a book's name while keeping its index.
+        const indexesChanged = !sameMembers(hiddenValues, values);
+        const namesChanged = !sameMembers(primaryNames, names);
+        hiddenValues = values;
+        if (namesChanged || checkbox.checked !== showPrimary) {
+            primaryNames = names;
+            showPrimary = checkbox.checked;
+            for (const callback of subscribers) {
+                try {
+                    callback(getState());
+                } catch (error) {
+                    console.warn('[Hide Primary Lorebooks] Visibility subscriber failed.', error);
+                }
+            }
+        }
+        return indexesChanged || namesChanged;
     }
 
     const isHidden = option => !checkbox.checked && hiddenValues.has(option?.value);
@@ -71,6 +124,8 @@ function addControls(context) {
 
     function cleanup() {
         disposed = true;
+        eventSource.removeListener(API_REQUEST, announce);
+        subscribers.clear();
         observer.disconnect();
         eventSource.removeListener(eventTypes.CHARACTER_EDITED, onSourceChanged);
         eventSource.removeListener(eventTypes.CHARACTER_PAGE_LOADED, onSourceChanged);
@@ -108,12 +163,13 @@ function addControls(context) {
         eventSource.on(eventTypes.CHARACTER_EDITED, onSourceChanged);
         eventSource.on(eventTypes.CHARACTER_PAGE_LOADED, onSourceChanged);
         checkbox.addEventListener('change', onOptionsChanged);
+        eventSource.on(API_REQUEST, announce);
     } catch (error) {
         cleanup();
         throw error;
     }
 
-    return cleanup;
+    return { announce, cleanup };
 }
 
 function nativePicker($source, isHidden, accessibleName, refreshHiddenValues) {
